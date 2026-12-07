@@ -334,7 +334,15 @@ function expandPublications() {
             }
 
             $(publicationIdentifierElement).hide();
-            displayElement.insertBefore($(publicationIdentifierElement));
+            var insertionTarget = publicationIdentifierElement;
+            while (insertionTarget.parentElement) {
+                var parentDisplay = window.getComputedStyle(insertionTarget.parentElement).display;
+                if (!/^(inline|contents)/.test(parentDisplay)) {
+                    break;
+                }
+                insertionTarget = insertionTarget.parentElement;
+            }
+            displayElement.insertBefore($(insertionTarget));
         }
     });
 
@@ -391,8 +399,7 @@ function formatFirstPublicationRow() {
         // Try to find the relation type in the hidden span left by expandPublications
         // e.g., <span style="display: none;">Is Supplement To: </span>
         // This span is a sibling of the metadata elements identified above
-        var anchor = (identifierTypeElement.length > 0) ? identifierTypeElement :
-            (citationElement.length > 0) ? citationElement : null;
+        var anchor = (identifierTypeElement.length > 0) ? identifierTypeElement : null;
         if (anchor) {
             var hiddenSpan = anchor.siblings('span[style="display: none;"]').first();
             if (hiddenSpan.length > 0) {
@@ -403,6 +410,17 @@ function formatFirstPublicationRow() {
                     if (ALLOWED_RELATION_TYPES.indexOf(potentialRelation.toLowerCase()) !== -1) {
                         relationType = potentialRelation;
                     }
+                }
+            }
+        }
+
+        if (!relationType) {
+            var cleanText = $('<div/>').html(cleanHtml).text();
+            var cleanRelationMatch = cleanText.match(/^\s*([^:]+):/);
+            if (cleanRelationMatch) {
+                var cleanPotentialRelation = cleanRelationMatch[1].trim();
+                if (ALLOWED_RELATION_TYPES.indexOf(cleanPotentialRelation.toLowerCase()) !== -1) {
+                    relationType = cleanPotentialRelation;
                 }
             }
         }
