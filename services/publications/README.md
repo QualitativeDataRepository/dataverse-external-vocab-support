@@ -21,7 +21,7 @@ This example requires several files:
 - `services/publications/publications.js` : the JavaScript file that provides the functionality
 - `services/utils/cvocutils.js` : common utilities used across services
   
-(These scripts also use jQuery, Select2, and Citation.js, which are already included or loaded by the script.)
+(These scripts also use jQuery and Select2, which are already included or loaded by the script. `publications.js` loads Citation.js and DOMPurify from jsDelivr when needed.)
 
 ### How to install
 

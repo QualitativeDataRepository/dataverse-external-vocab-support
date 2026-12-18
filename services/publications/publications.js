@@ -7,8 +7,11 @@ window.publications.config = window.publications.config || {
     // The 0.9 package is modular and its browser entry point does not expose
     // the plugins required by this script. Use the legacy browser bundle,
     // which includes both the CSL and DOI plugins.
-    citationJsUrl: 'https://cdn.jsdelivr.net/npm/citation-js@0.7.18/build/citation.min.js'
+    citationJsUrl: 'https://cdn.jsdelivr.net/npm/citation-js@0.7.18/build/citation.min.js',
+    domPurifyUrl: 'https://cdn.jsdelivr.net/npm/dompurify@3.5.1/dist/purify.min.js'
 };
+window.publications.config.domPurifyUrl = window.publications.config.domPurifyUrl ||
+    'https://cdn.jsdelivr.net/npm/dompurify@3.5.1/dist/purify.min.js';
 
 window.publications.state = window.publications.state || {
     orcidBaseUrl: null,
@@ -27,7 +30,8 @@ window.publications.state = window.publications.state || {
     loadedLang: null,
     i18nPromise: null,
     cslStylePromise: null,
-    citationJsPromise: null
+    citationJsPromise: null,
+    domPurifyPromise: null
 };
 
 function getCslConfig(citationJs) {
@@ -96,6 +100,33 @@ function loadCitationJs() {
     return window.publications.state.citationJsPromise;
 }
 
+function loadDOMPurify() {
+    if (globalThis.DOMPurify && typeof globalThis.DOMPurify.sanitize === 'function') {
+        return Promise.resolve(globalThis.DOMPurify);
+    }
+
+    if (window.publications.state.domPurifyPromise) {
+        return window.publications.state.domPurifyPromise;
+    }
+
+    window.publications.state.domPurifyPromise = new Promise(function(resolve, reject) {
+        $.getScript(window.publications.config.domPurifyUrl)
+            .done(function() {
+                if (!globalThis.DOMPurify || typeof globalThis.DOMPurify.sanitize !== 'function') {
+                    reject(new Error('DOMPurify loaded, but its sanitize function is unavailable.'));
+                    return;
+                }
+
+                resolve(globalThis.DOMPurify);
+            })
+            .fail(function(jqXHR, textStatus, errorThrown) {
+                reject(new Error('Failed to load DOMPurify: ' + textStatus + ': ' + errorThrown));
+            });
+    });
+
+    return window.publications.state.domPurifyPromise;
+}
+
 function loadCslStyle() {
     if (window.publications.state.cslStylePromise) {
         return window.publications.state.cslStylePromise;
@@ -140,15 +171,23 @@ $(document).ready(function() {
     });
 
     loadI18n(lang, scriptSrc).then(function() {
-        expandPublications();
-        updatePublicationInputs();
+        return loadDOMPurify()
+            .then(function() {
+                expandPublications();
+            })
+            .catch(function(error) {
+                console.error('Publication citations were not expanded because DOMPurify could not be loaded:', error);
+            })
+            .then(function() {
+                updatePublicationInputs();
 
-        // Only enable ORCID-related support if we are in edit mode
-        // (i.e., there are inputs for authors or publications)
-        if ($('input[data-cvoc-parent="author"]').length > 0 || $(window.publications.config.publicationInputSelector).length > 0) {
-            refreshOrcidSupport();
-            setupPublicationsObserver();
-        }
+                // Only enable ORCID-related support if we are in edit mode
+                // (i.e., there are inputs for authors or publications)
+                if ($('input[data-cvoc-parent="author"]').length > 0 || $(window.publications.config.publicationInputSelector).length > 0) {
+                    refreshOrcidSupport();
+                    setupPublicationsObserver();
+                }
+            });
     });
 });
 
@@ -193,6 +232,24 @@ function getElementValue(element) {
     }
 
     return (element.text() || '').trim();
+}
+
+function escapeHtml(text) {
+    var container = document.createElement('div');
+    container.textContent = text || '';
+    return container.innerHTML;
+}
+
+function getCitationHtml(element) {
+    if (!element || element.length === 0) {
+        return '';
+    }
+
+    if (element.is('input, textarea, select')) {
+        return escapeHtml((element.val() || '').trim());
+    }
+
+    return element.html() || '';
 }
 
 function getPidText(identifierType, identifier) {
@@ -279,17 +336,17 @@ function expandPublications() {
             if(!relationType) {
                 relationType = window.publications.state.i18n.relationNotSpecified;
             }
-            var citationText = getElementValue(citationElement);
+            var citationHtml = getCitationHtml(citationElement);
             var identifierType = getElementValue(identifierTypeElement);
             var urlValue = getElementValue(urlElement);
             var pidUrl = getPidUrl(identifierType, identifier, '');
             var pidText = getPidText(identifierType, identifier);
 
-            if (!citationText) {
-                citationText = identifier;
+            if (!citationTextFromHtml(citationHtml)) {
+                citationHtml = escapeHtml(identifier);
             }
 
-            var citationContent = buildPublicationCitationBlock(citationText, pidUrl, urlValue, pidText);
+            var citationContent = buildPublicationCitationBlock(citationHtml, pidUrl, urlValue, pidText);
 
             var displayElement = $('<div/>');
 
@@ -363,31 +420,30 @@ function formatFirstPublicationRow() {
     var rawHtml = cell.html() || '';
 
     // Extract URLs from the raw HTML first
-    var temp = $('<div/>').html(rawHtml);
+    var temp = new DOMParser().parseFromString(rawHtml, 'text/html');
     var pidUrl = '';
     var otherUrl = '';
     var pidTypeNames = ['doi', 'issn', 'eissn', 'isbn', 'uri', 'url', 'pmid', 'handle', 'ark', 'arxiv', 'bibcode', 'cstr', 'ean13', 'lissn', 'lsid', 'purl', 'upc', 'urn'];
 
-    temp.find('a').each(function() {
-        var href = ($(this).attr('href') || '').trim();
-        if (!href || !/^https?:\/\//i.test(href)) {
-            return;
+    Array.prototype.forEach.call(temp.querySelectorAll('a'), function(anchor) {
+        var href = (anchor.getAttribute('href') || '').trim();
+        if (isSafeHttpUrl(href)) {
+            var isPidUrl = pidTypeNames.some(function(pidType) {
+                return href.toLowerCase().indexOf(pidType) >= 0;
+            });
+
+            if (isPidUrl && !pidUrl) {
+                pidUrl = href.replace(/[.,;]+$/, '');
+            } else if (!isPidUrl && !otherUrl) {
+                otherUrl = href.replace(/[.,;]+$/, '');
+            }
         }
 
-        var isPidUrl = pidTypeNames.some(function(pidType) {
-            return href.toLowerCase().indexOf(pidType) >= 0;
-        });
-
-        if (isPidUrl && !pidUrl) {
-            pidUrl = href.replace(/[.,;]+$/, '');
-        } else if (!isPidUrl && !otherUrl) {
-            otherUrl = href.replace(/[.,;]+$/, '');
-        }
+        anchor.remove();
     });
 
     // Remove links from the citation HTML to separate citation text from identifiers
-    var cleanHtml = rawHtml.replace(/<span>\s*<a\b[^>]*>.*?<\/a>\s*<\/span>/ig, '')
-        .replace(/<a\b[^>]*>.*?<\/a>/ig, '');
+    var cleanHtml = temp.body.innerHTML;
 
     // After v6.12, this element is not generated by Dataverse
     var relationTypeElement = $('[data-cvoc-metadata-name="publicationRelationType"][data-cvoc-index="0"]');
@@ -415,7 +471,7 @@ function formatFirstPublicationRow() {
         }
 
         if (!relationType) {
-            var cleanText = $('<div/>').html(cleanHtml).text();
+            var cleanText = citationTextFromHtml(cleanHtml);
             var cleanRelationMatch = cleanText.match(/^\s*([^:]+):/);
             if (cleanRelationMatch) {
                 var cleanPotentialRelation = cleanRelationMatch[1].trim();
@@ -430,23 +486,19 @@ function formatFirstPublicationRow() {
         relationType = window.publications.state.i18n.relationNotSpecified;
     }
 
-    var citationHtml = cleanHtml;
+    var citationContent = sanitizeCitationHtml(cleanHtml);
     if (relationType && relationType !== window.publications.state.i18n.relationNotSpecified) {
-        var escapedRelation = relationType.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        var relationMatch = cleanHtml.match(new RegExp('^\\s*' + escapedRelation + '\\s*:\\s*(.*)$', 'i'));
-        if (relationMatch) {
-            citationHtml = relationMatch[1].trim();
-        }
+        removeLeadingCitationPrefix(citationContent, relationType + ':');
     }
 
-    var citationText = $('<div/>').html(citationHtml).text()
+    var citationText = citationContent.textContent
         .replace(/\s{2,}/g, ' ')
         .trim();
 
     if (citationText || pidUrl || otherUrl) {
         var displayElement = $('<div/>');
 
-        var citationBlock = buildPublicationCitationBlock(citationText, pidUrl, otherUrl, getPidText(identifierType, pidUrl));
+        var citationBlock = buildPublicationCitationBlock(citationContent, pidUrl, otherUrl, getPidText(identifierType, pidUrl));
 
         if (relationType) {
             displayElement.append(
@@ -465,7 +517,59 @@ function formatFirstPublicationRow() {
     }
 }
 
-function buildPublicationCitationBlock(citationText, pidUrl, urlValue, pidText) {
+function sanitizeCitationHtml(citationHtml) {
+    return globalThis.DOMPurify.sanitize(citationHtml || '', {
+        ALLOWED_TAGS: ['b', 'strong', 'i', 'em', 'u', 'sub', 'sup', 'br'],
+        ALLOWED_ATTR: [],
+        KEEP_CONTENT: true,
+        RETURN_DOM_FRAGMENT: true
+    });
+}
+
+function citationTextFromHtml(citationHtml) {
+    return sanitizeCitationHtml(citationHtml).textContent
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+}
+
+function removeLeadingCitationPrefix(citationContent, prefix) {
+    var textNodes = [];
+
+    function collectTextNodes(node) {
+        if (node.nodeType === Node.TEXT_NODE) {
+            textNodes.push(node);
+            return;
+        }
+
+        Array.prototype.forEach.call(node.childNodes, collectTextNodes);
+    }
+
+    collectTextNodes(citationContent);
+    var leadingText = textNodes.map(function(node) { return node.nodeValue; }).join('');
+    var trimmedLeadingText = leadingText.replace(/^\s+/, '');
+    if (trimmedLeadingText.substring(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) {
+        return;
+    }
+
+    var removeLength = leadingText.length - trimmedLeadingText.length + prefix.length;
+    while (removeLength < leadingText.length && /\s/.test(leadingText.charAt(removeLength))) {
+        removeLength++;
+    }
+
+    textNodes.some(function(node) {
+        var length = node.nodeValue.length;
+        var currentRemoval = Math.min(removeLength, length);
+        node.nodeValue = node.nodeValue.substring(currentRemoval);
+        removeLength -= currentRemoval;
+        return removeLength === 0;
+    });
+}
+
+function isSafeHttpUrl(url) {
+    return /^https?:\/\//i.test((url || '').trim());
+}
+
+function buildPublicationCitationBlock(citationHtml, pidUrl, urlValue, pidText) {
     var citationContent = $('<div/>').css({
         'margin-left': '2em',
         'margin-right': '2em',
@@ -473,9 +577,10 @@ function buildPublicationCitationBlock(citationText, pidUrl, urlValue, pidText) 
         'padding': '0.75em',
         'border-radius': '0.5em',
         'display': 'block'
-    }).text(citationText);
+    }).append(citationHtml && citationHtml.nodeType === Node.DOCUMENT_FRAGMENT_NODE ?
+        citationHtml : sanitizeCitationHtml(citationHtml));
 
-    if (pidUrl) {
+    if (isSafeHttpUrl(pidUrl)) {
         citationContent
             .append(' ')
             .append(
@@ -487,7 +592,7 @@ function buildPublicationCitationBlock(citationText, pidUrl, urlValue, pidText) 
             );
     }
 
-    if (urlValue && normalizeUrlForComparison(urlValue) !== normalizeUrlForComparison(pidUrl)) {
+    if (isSafeHttpUrl(urlValue) && normalizeUrlForComparison(urlValue) !== normalizeUrlForComparison(pidUrl)) {
         citationContent
             .append(' ')
             .append(
@@ -1044,22 +1149,31 @@ function customMatcher(params, data) {
 
 // Format the publication display in the dropdown
 function formatPublication(publication) {
+    var titleContent = globalThis.DOMPurify && typeof globalThis.DOMPurify.sanitize === 'function' ?
+        sanitizeCitationHtml(publication.text || '') : document.createTextNode(publication.text || '');
+    var titleElement = $('<div/>').addClass('publication-title').append(titleContent);
+
     if (!publication.id) {
-        return publication.text;
+        return titleElement;
     }
 
-    var orcidInfo = '';
+    var publicationElement = $('<div/>').addClass('publication-item')
+        .append(titleElement)
+        .append(
+            $('<div/>')
+                .addClass('cvoc-extra-info text-muted small')
+                .text((publication.identifierType || '') + ': ' + publication.id)
+        );
+
     if (publication.orcidId) {
-        orcidInfo = '<div class="cvoc-extra-info text-muted small">From ORCID: ' + publication.orcidId + '</div>';
+        publicationElement.append(
+            $('<div/>')
+                .addClass('cvoc-extra-info text-muted small')
+                .text('From ORCID: ' + publication.orcidId)
+        );
     }
 
-    return $(
-        '<div class="publication-item">' +
-        '<div class="publication-title">' + publication.text + '</div>' +
-        '<div class="cvoc-extra-info text-muted small">' + publication.identifierType + ': ' + publication.id + '</div>' +
-        orcidInfo +
-        '</div>'
-    );
+    return publicationElement;
 }
 
 /**
